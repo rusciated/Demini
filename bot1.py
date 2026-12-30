@@ -11,7 +11,7 @@ from google import genai
 from google.genai import types
 import yt_dlp
 
-logging.getLogger("google_genai").setLevel(logging.WARNING)    # hides "AFC is enabled" spam
+logging.getLogger("google_genai").setLevel(logging.WARNING)  # hides "AFC is enabled" spam
 logging.getLogger("discord.player").setLevel(logging.WARNING)  # hides ffmpeg terminate spam
 
 
@@ -29,7 +29,6 @@ if davey_ver == "NOT INSTALLED" or not davey_ver.startswith("0.1"):
     print("WARNING: music will be silent unless davey is 0.1.x. "
           "Run with: py -3.12 bot.py  (after: py -3.12 -m pip install davey==0.1.7)")
 
-# Keys are read from your .env file (never typed into the code)
 load_dotenv()
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
@@ -43,14 +42,16 @@ gemini = genai.Client(api_key=GEMINI_API_KEY)
 # The text the bot shows when someone runs /introduction.
 # Replace "add text here" with your own text. You can use several lines
 # by keeping the triple quotes.
-INTRO_TEXT = """add text here"""
+INTRO_TEXT = """intro"""
 # ===================================================
 
 # Models are tried in this order. If one fails or takes over 30 seconds,
-# the next one is used.
+# the next one is used. Delete any model that prints "limit: 0" or "404".
 MODELS = [
     "gemini-3.8-flash",
     "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-3.5-flash",
 ]
 
 intents = discord.Intents.default()
@@ -87,6 +88,7 @@ FFMPEG_OPTIONS = "-vn -loglevel warning"
 queues = {}    # guild id -> list of songs waiting
 current = {}   # guild id -> song that is playing right now
 play_gen = {}  # guild id -> counter; a replaced song's "finished" callback is ignored
+looping = set()  # guild ids that have loop turned on
 
 
 def extract(query):
@@ -127,32 +129,50 @@ def bump_gen(guild_id):
 
 
 class SwappableSource(discord.AudioSource):
-    """Wraps the audio so we can jump to another time without stopping the player."""
+    """Wraps the audio so we can jump to another time or loop without stopping the player."""
 
-    def __init__(self, inner):
+    def __init__(self, inner, url, duration, guild_id, start=0):
         self.inner = inner
+        self.url = url
+        self.duration = duration
+        self.guild_id = guild_id
+        self.position = int(start * 50)  # one audio frame is 20 ms
+        self.spare = None  # next loop's stream, opened early
 
     def read(self):
         inner = self.inner
-        try:
-            data = inner.read()
-        except Exception:
-            data = b""  # the old stream was closed mid-read (happens during a jump)
+        data = inner.read()
         # If we swapped streams while reading, read from the new one instead
         if not data and inner is not self.inner:
-            return self.inner.read()
+            data = self.inner.read()
+
+        if data:
+            self.position += 1
+            # 10 seconds before the end, get the replay ready
+            if (self.guild_id in looping and self.spare is None and self.duration
+                    and self.position >= (self.duration - 10) * 50):
+                self.spare = make_source(self.url)
+        elif self.guild_id in looping:
+            # Song ended: go straight back to 0:00
+            new, self.spare = self.spare or make_source(self.url), None
+            self.swap(new)
+            data = self.inner.read()
         return data
 
     def is_opus(self):
         return False
 
-    def swap(self, new_inner):
+    def swap(self, new_inner, start=0):
         old = self.inner
         self.inner = new_inner
+        self.position = int(start * 50)
         old.cleanup()
 
     def cleanup(self):
         self.inner.cleanup()
+        if self.spare:
+            self.spare.cleanup()
+            self.spare = None
 
 
 def make_source(url, start=0):
@@ -174,23 +194,29 @@ async def start_song(guild, song, start=0):
     try:
         fresh = await asyncio.to_thread(extract, song["page"])
         print("Playing:", fresh["title"], f"(from {fmt_time(start)})" if start else "")
-        source = SwappableSource(make_source(fresh["url"], start))
+        source = SwappableSource(make_source(fresh["url"], start), fresh["url"],
+                                 fresh.get("duration"), guild.id, start)
         gen = bump_gen(guild.id)
 
-        def after_play(err):
-            if err:
-                print("Playback error:", repr(err))
-            # Only move to the next song if this song wasn't replaced or stopped
-            if play_gen.get(guild.id) == gen:
-                asyncio.run_coroutine_threadsafe(play_next(guild), bot.loop)
-
-        current[guild.id] = {
+        entry = {
             "title": fresh["title"],
             "page": fresh["page"],
             "url": fresh["url"],
             "duration": fresh.get("duration"),
             "source": source,
         }
+
+        def after_play(err):
+            if err:
+                print("Playback error:", repr(err))
+            # Only move to the next song if this song wasn't replaced or stopped
+            if play_gen.get(guild.id) == gen:
+                # Loop on: put this song back at the front, unless it was skipped
+                if guild.id in looping and not err and not entry.get("skipped"):
+                    queues.setdefault(guild.id, []).insert(0, {"page": entry["page"]})
+                asyncio.run_coroutine_threadsafe(play_next(guild), bot.loop)
+
+        current[guild.id] = entry
         vc.play(source, after=after_play)
         return True
     except Exception as e:
@@ -272,6 +298,9 @@ skip_group = app_commands.Group(name="skip", description="Skip songs or jump to 
 async def skip_next(interaction: discord.Interaction):
     vc = interaction.guild.voice_client if interaction.guild else None
     if vc and (vc.is_playing() or vc.is_paused()):
+        song = current.get(interaction.guild.id)
+        if song:
+            song["skipped"] = True  # don't repeat a skipped song
         vc.stop()  # the song's callback starts the next one
         await interaction.response.send_message("Skipped.")
     else:
@@ -296,12 +325,12 @@ async def skip_to(interaction: discord.Interaction, time: str):
 
     # Unreadable time, or past the end of the song
     if seconds is None or (duration and seconds >= duration):
-        await interaction.response.send_message("Invalid", ephemeral=True)
+        await interaction.response.send_message("Invalid timestamp.", ephemeral=True)
         return
 
     try:
         print("Seeking to", fmt_time(seconds))
-        song["source"].swap(make_source(song["url"], seconds))
+        song["source"].swap(make_source(song["url"], seconds), seconds)
     except Exception as e:
         print("Seek error:", repr(e))
         traceback.print_exc()
@@ -322,10 +351,27 @@ async def stop(interaction: discord.Interaction):
         bump_gen(interaction.guild.id)  # no auto-advance after this
         queues[interaction.guild.id] = []
         current.pop(interaction.guild.id, None)
+        looping.discard(interaction.guild.id)
         await vc.disconnect(force=True)
         await interaction.response.send_message("Stopped and left the channel.")
     else:
         await interaction.response.send_message("I'm not in a voice channel.", ephemeral=True)
+
+
+@tree.command(name="loop", description="Turn repeating the current song on or off")
+async def loop_song(interaction: discord.Interaction):
+    vc = interaction.guild.voice_client if interaction.guild else None
+    if not vc or not (vc.is_playing() or vc.is_paused()):
+        await interaction.response.send_message("Nothing is playing.", ephemeral=True)
+        return
+
+    guild_id = interaction.guild.id
+    if guild_id in looping:
+        looping.discard(guild_id)
+        await interaction.response.send_message("Loop is **off**.")
+    else:
+        looping.add(guild_id)
+        await interaction.response.send_message("Loop is **on**. This song will repeat.")
 
 
 @tree.command(name="beep", description="Play a 5 second test tone")
@@ -389,7 +435,7 @@ synced = False
 async def on_ready():
     global synced
     if not synced:
-        await tree.sync()  # registers /introduction, /music, /skip, /stop, /beep
+        await tree.sync()  # registers /introduction, /music, /skip, /stop, /loop, /beep
         synced = True
     print(f"Logged in as {bot.user}")
 
@@ -439,7 +485,10 @@ async def on_message(message):
 
         print(f"Answered using {model_used}")
 
-        watermark = f"\n-# Replied using Gemini ({model_used})"
+        watermark = (
+            f"\n-# Replied using Gemini ({model_used})"
+            "\n-# Gemini is an AI and can make mistakes."
+        )
 
         # Leave room for the watermark under Discord's 2000 character limit
         chunks = [reply[i:i + 1900] for i in range(0, len(reply), 1900)]
